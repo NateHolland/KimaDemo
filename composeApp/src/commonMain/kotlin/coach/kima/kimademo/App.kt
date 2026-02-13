@@ -87,7 +87,7 @@ import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 
 val androidPath = "yolov10n_float16.tflite"
-val iosPath = "YOLOv3FP16"
+val iosPath = "yolov5s"
 
 @Composable
 internal fun App() = MaterialTheme {
