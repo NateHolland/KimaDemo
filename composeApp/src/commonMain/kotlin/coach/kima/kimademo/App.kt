@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -79,7 +80,6 @@ import io.github.vinceglb.filekit.FileKit
 import io.github.vinceglb.filekit.PlatformFile
 import io.github.vinceglb.filekit.absolutePath
 import io.github.vinceglb.filekit.dialogs.FileKitType
-import io.github.vinceglb.filekit.dialogs.compose.rememberShareFileLauncher
 import io.github.vinceglb.filekit.dialogs.openFilePicker
 import io.github.vinceglb.filekit.extension
 import io.github.vinceglb.filekit.filesDir
@@ -151,9 +151,7 @@ fun RecordedSample() {
 
 @Composable
 private fun SingleRecordedAnalysis() {
-    var videoFile: PlatformFile? = null
     var path by remember { mutableStateOf("") }
-    var extension by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(false) }
     var totalTime by remember { mutableStateOf<Long?>(null) }
@@ -161,11 +159,10 @@ private fun SingleRecordedAnalysis() {
     Column(modifier = Modifier.fillMaxSize()) {
         Button(onClick = {
             scope.launch {
-                videoFile = FileKit.openFilePicker(type = FileKitType.Video)
+                val videoFile = FileKit.openFilePicker(type = FileKitType.Video)
                 loading = true
                 videoFile?.also { vid ->
                     path = vid.absolutePath()
-                    extension = vid.extension
                 }
                 loading = false
             }
@@ -209,6 +206,7 @@ private data class BatchItem(
     val status: BatchStatus = BatchStatus.PENDING,
     val durationMs: Long? = null,
     val error: String? = null,
+    val outputPath: String? = null,
 )
 
 private fun nowMs(): Long {
@@ -222,6 +220,7 @@ private fun BatchRecordedAnalysis() {
     val items = remember { mutableStateListOf<BatchItem>() }
     var batchJob by remember { mutableStateOf<Job?>(null) }
     var isRunning by remember { mutableStateOf(false) }
+    var selectedOutputPath by remember { mutableStateOf<String?>(null) }
     val generalModel = rememberObjectModel(ModelPath(androidPath, iosPath))
     val frameAnalyser = remember { FrameAnalyser(generalModel) }
 
@@ -235,7 +234,7 @@ private fun BatchRecordedAnalysis() {
         batchJob = scope.launch {
             for (i in items.indices) {
                 if (!isActive) break
-                updateItem(i) { it.copy(status = BatchStatus.RUNNING, error = null) }
+                updateItem(i) { it.copy(status = BatchStatus.RUNNING, error = null, outputPath = null) }
                 val startMs = nowMs()
                 try {
                     val timestamps = listVideoFrameTimestamps(items[i].path)
@@ -251,26 +250,53 @@ private fun BatchRecordedAnalysis() {
                         }
                         continue
                     }
+
+                    val outputFile = PlatformFile(
+                        FileKit.filesDir,
+                        "batch-${items[i].id}.mp4"
+                    )
+                    var videoBuilder: VideoBuilder? = null
+                    var firstFrameTimestamp: Long? = null
+
                     updateItem(i) { it.copy(totalFrames = timestamps.size, processedFrames = 0) }
                     var processed = 0
                     for (timestamp in timestamps) {
                         if (!isActive) break
                         val frame = extractFrame(items[i].path, timestamp)
                         if (frame != null) {
-                            frameAnalyser.analyseFrame(frame)
+                            val results = frameAnalyser.analyseFrame(frame)
+                            val bitmap = frame.drawAnalysisResults(results)
+                            if (videoBuilder == null) {
+                                videoBuilder = createVideoBuilder(
+                                    outputPath = outputFile.path,
+                                    fps = 30,
+                                    width = bitmap.width,
+                                    height = bitmap.height
+                                )
+                            }
+                            val baseTimestamp = firstFrameTimestamp ?: frame.timestamp
+                            if (firstFrameTimestamp == null) firstFrameTimestamp = baseTimestamp
+                            val relativeTimestamp = frame.timestamp - baseTimestamp
+                            videoBuilder?.addFrame(bitmap, relativeTimestamp)
                         }
                         processed += 1
                         if (processed % 5 == 0 || processed == timestamps.size) {
                             updateItem(i) { it.copy(processedFrames = processed) }
                         }
                     }
+
                     if (isActive) {
+                        val saved = videoBuilder?.finalize() as? String
                         updateItem(i) {
                             it.copy(
                                 status = BatchStatus.DONE,
                                 processedFrames = processed,
                                 durationMs = nowMs() - startMs,
+                                outputPath = saved,
                             )
+                        }
+                        if (saved != null) {
+                            selectedOutputPath = saved
                         }
                     } else {
                         updateItem(i) { it.copy(status = BatchStatus.CANCELED) }
@@ -295,8 +321,6 @@ private fun BatchRecordedAnalysis() {
         }
     }
 
-    val totalFrames = items.sumOf { it.totalFrames }
-    val processedFrames = items.sumOf { it.processedFrames }
     val completed = items.count { it.status == BatchStatus.DONE }
     val failed = items.count { it.status == BatchStatus.ERROR }
 
@@ -328,6 +352,9 @@ private fun BatchRecordedAnalysis() {
         }
 
         if (items.isNotEmpty()) {
+            val totalFrames = items.sumOf { it.totalFrames }
+            val processedFrames = items.sumOf { it.processedFrames }
+
             Spacer(Modifier.width(12.dp))
             Text("Summary", style = MaterialTheme.typography.titleMedium)
             Text("Videos: ${items.size} | Completed: $completed | Failed: $failed")
@@ -337,10 +364,48 @@ private fun BatchRecordedAnalysis() {
                 Text("Overall: $processedFrames / $totalFrames frames")
             }
 
+            selectedOutputPath?.let { selectedPath ->
+                Spacer(Modifier.width(12.dp))
+                Text("Selected Output", style = MaterialTheme.typography.titleSmall)
+                val playerHost = remember(selectedPath) {
+                    MediaPlayerHost(
+                        mediaUrl = selectedPath,
+                        isLooping = true,
+                        isPaused = false,
+                        isMuted = true,
+                        initialVideoFitMode = ScreenResize.FIT,
+                    )
+                }
+                VideoPlayerComposable(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp)
+                        .aspectRatio(16f / 9f),
+                    playerHost = playerHost,
+                    playerConfig = VideoPlayerConfig(
+                        isSeekBarVisible = true,
+                        isDurationVisible = true,
+                        isFastForwardBackwardEnabled = false,
+                        isMuteControlEnabled = false,
+                        isSpeedControlEnabled = false,
+                        isScreenLockEnabled = false,
+                        isScreenResizeEnabled = false,
+                        isFullScreenEnabled = false,
+                        isPauseResumeEnabled = true,
+                    )
+                )
+            }
+
             Spacer(Modifier.width(12.dp))
             items.forEachIndexed { index, item ->
                 Column(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Text(item.name, style = MaterialTheme.typography.titleSmall)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(item.name, style = MaterialTheme.typography.titleSmall)
+                        val canView = item.outputPath != null
+                        Button(onClick = { selectedOutputPath = item.outputPath }, enabled = canView) {
+                            Text("View")
+                        }
+                    }
                     val total = item.totalFrames
                     val processed = item.processedFrames
                     val progress = if (total > 0) processed.toFloat() / total.toFloat() else 0f
@@ -363,7 +428,6 @@ fun FrameAnalysis(
 ) {
     val coroutineScope = rememberCoroutineScope()
     var currentJob by remember { mutableStateOf<Job?>(null) }
-    var image by remember { mutableStateOf<InputFrame?>(null) }
     val timeRange = Pair(0L, duration)
     var frame by remember { mutableStateOf(timeRange.first) }
     val generalModel = rememberObjectModel(ModelPath(androidPath, iosPath))
@@ -371,7 +435,6 @@ fun FrameAnalysis(
     var bitmap by remember { mutableStateOf<ImageBitmap?>(null) }
     val videoBuilder = remember { mutableStateOf<VideoBuilder?>(null) }
     var isRecording by remember { mutableStateOf(false) }
-    val launcher = rememberShareFileLauncher()
     val file = PlatformFile(FileKit.filesDir, "video.mp4")
     var savedPath: String? by remember { mutableStateOf(null) }
     lateinit var size: Pair<Int, Int>
@@ -429,9 +492,9 @@ fun FrameAnalysis(
                                 size = Pair(it.width, it.height)
                                 startRecording()
                             }
-                            if (firstFrameTimestamp == null) firstFrameTimestamp = frame.timestamp
-                            val relativeTimestamp =
-                                frame.timestamp - (firstFrameTimestamp ?: frame.timestamp)
+                            val baseTimestamp = firstFrameTimestamp ?: frame.timestamp
+                            if (firstFrameTimestamp == null) firstFrameTimestamp = baseTimestamp
+                            val relativeTimestamp = frame.timestamp - baseTimestamp
                             videoBuilder.value?.addFrame(it, relativeTimestamp)
                             bitmap = it
                         }
@@ -516,7 +579,6 @@ fun CameraSample() {
     val skeletonRepository = remember { SkeletonRepository() }
     val customObjectRespository = remember { CustomObjectRespository() }
     val skeleton by skeletonRepository.skeletonFlow.collectAsState()
-    val customObjects by customObjectRespository.customObjectFlow.collectAsState()
     var permissionGranted by remember { mutableStateOf(false) }
     var recordingId: String? by remember { mutableStateOf(null) }
     var path by remember { mutableStateOf("") }
@@ -594,7 +656,7 @@ fun CameraSample() {
                             previewFillMode = previewFillMode,
                             recordingId = recordingId,
                             controller = controller,
-                            onVideoSaved = { id, url -> path = url },
+                            onVideoSaved = { _, url -> path = url },
                         )
                     }
                 }
